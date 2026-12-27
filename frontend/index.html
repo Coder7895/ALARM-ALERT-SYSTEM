@@ -13236,13 +13236,13 @@
     if(btn) btn.textContent = '✓ Siren Silenced';
   };
 
-  window.triggerFireAlertAtPoint = function(x, z, originLabel, houseKey, cause, isRemoteSync, silentRestore){
+  window.triggerFireAlertAtPoint = function(x, z, originLabel, houseKey, cause, isRemoteSync, silentRestore, remoteAlertId){
     var inRange = getHousesWithin500m(x, z);
     var notifiedMap = {};
     inRange.forEach(function(item){ notifiedMap[item.house.key] = item.distMeters; });
 
     var timeNow = new Date().toLocaleTimeString();
-    var alertId = 'FIRE-' + Math.floor(1000 + Math.random() * 9000);
+    var alertId = remoteAlertId || ('FIRE-' + Math.floor(1000 + Math.random() * 9000));
     var causeStr = cause || ((document.getElementById('fire-cause-select') || {}).value) || 'Structural Fire Emergency';
 
     window.fireAlertState = {
@@ -13497,7 +13497,7 @@
       setMapRadiusCenter(window.mapRadiusState.x, window.mapRadiusState.z, window.mapRadiusState.label, window.mapRadiusState.houseKey);
     }
     selectFireOriginHouse(window.selectedFireHouseKey || 'house-1');
-    if(!isRemoteSync) syncFireStateToRelay({ active: false });
+    if(!isRemoteSync) syncFireStateToRelay({ active: false, id: 'CLEAR-' + Date.now() });
   };
 
   /* ================= 11. MOBILE PHONE PAIRING & LIVE RELAY SYNC (LOCAL + NETLIFY READY) ================= */
@@ -13520,15 +13520,34 @@
   }
   var activeRoomId = getWaterrrrRoomId();
 
+  function publishCloudRelay(msgType, payload){
+    var env = {
+      room: activeRoomId,
+      type: msgType,
+      ts: Date.now(),
+      payload: payload || { active: false }
+    };
+    // Route ntfy.sh publishing through our server-side proxy so browser CORS never blocks alerts
+    fetch('/api/relay-publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(env)
+    }).then(function(r){
+      if(!r.ok) console.warn('Cloud relay publish status:', r.status, msgType);
+    }).catch(function(err){
+      console.warn('Cloud relay publish failed:', msgType, err);
+    });
+  }
+
   function applyRemoteFireSync(payload, silentRestore){
     if(!payload) return;
     if(payload.active){
       if(payload.id && payload.id === lastSyncedFireId) return;
       lastSyncedFireId = payload.id || ('REMOTE-' + Date.now());
       if(window.fireAlertState && window.fireAlertState.active && window.fireAlertState.id === payload.id) return;
-      triggerFireAlertAtPoint(payload.x, payload.z, payload.originLabel, payload.houseKey, payload.cause || 'Remote Mobile Fire Alert', true, silentRestore);
+      triggerFireAlertAtPoint(payload.x, payload.z, payload.originLabel, payload.houseKey, payload.cause || 'Remote Mobile Fire Alert', true, silentRestore, payload.id);
     } else if(window.fireAlertState && window.fireAlertState.active){
-      lastSyncedFireId = null;
+      lastSyncedFireId = payload.id || null;
       clearFireAlert(true);
     }
   }
@@ -13563,11 +13582,8 @@
         body: JSON.stringify(payload || {})
       }).catch(function(){ hasLocalPythonRelay = false; });
     }
-    // Backup Cloud SSE Relay
-    fetch('https://ntfy.sh/' + encodeURIComponent(activeRoomId), {
-      method: 'POST',
-      body: JSON.stringify({ type: 'fire_state', ts: Date.now(), payload: payload || { active: false } })
-    }).catch(function(){});
+    // Backup Cloud SSE Relay via server-side proxy (avoids browser 403 CORS block on ntfy.sh)
+    publishCloudRelay('fire_state', payload || { active: false, id: 'CLEAR-' + Date.now() });
   }
 
   function renderConnectedMobilesList(lanList){
@@ -13603,7 +13619,7 @@
   function startCloudMobileListener(){
     if(cloudListenerStarted) return;
     cloudListenerStarted = true;
-    if(typeof EventSource !== 'undefined' && !window.__emerrrSseSource){
+    if(isLocalPrivateHost && typeof EventSource !== 'undefined' && !window.__emerrrSseSource){
       try {
         window.__emerrrSseSource = new EventSource('/api/notifications/stream');
         window.__emerrrSseSource.addEventListener('fire_alert', function(e){
@@ -13939,6 +13955,10 @@
   }
 
   window.pollConnectedMobiles = function(){
+    if(!isLocalPrivateHost && !hasLocalPythonRelay){
+      renderConnectedMobilesList(null);
+      return;
+    }
     if(!hasLocalPythonRelay && relayFailureCount > 15){
       renderConnectedMobilesList(null);
       return;
@@ -14458,6 +14478,7 @@
         body: JSON.stringify(payload && payload.acknowledgedBy ? Object.assign({}, payload, { hospitalName: payload.acknowledgedBy }) : (payload || {}))
       }).catch(function(){});
     }
+    publishCloudRelay('hospital_state', payload || { active: false, id: 'HCLEAR-' + Date.now() });
   }
 
   function applyRemoteHospitalSync(payload, silentRestore){
@@ -14874,10 +14895,7 @@
         body: JSON.stringify(payload || {})
       }).catch(function(){});
     }
-    fetch('https://ntfy.sh/' + encodeURIComponent(activeRoomId), {
-      method: 'POST',
-      body: JSON.stringify({ type: 'speaker_state', ts: Date.now(), payload: payload || { active: false } })
-    }).catch(function(){});
+    publishCloudRelay('speaker_state', payload || { active: false, id: 'SPKCLR-' + Date.now() });
   }
 
   function applyRemoteSpeakerSync(payload, silentRestore){

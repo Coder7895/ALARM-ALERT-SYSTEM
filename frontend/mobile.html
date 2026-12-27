@@ -628,10 +628,29 @@
     var sbAuthReady = false;
     try{
       var scfg = window.SUPABASE_CONFIG || {};
-      if(window.supabase && scfg.url && scfg.anonKey){
+      var sbConfigured = window.supabase && scfg.url && scfg.anonKey &&
+        scfg.url.indexOf('YOUR_') === -1 && scfg.anonKey.indexOf('YOUR_') === -1;
+      if(sbConfigured){
         sbClient = window.supabase.createClient(scfg.url, scfg.anonKey);
       }
     }catch(e){}
+
+    function publishMobileCloudRelay(msgType, payload){
+      fetch('/api/relay-publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room: roomId,
+          type: msgType,
+          ts: Date.now(),
+          payload: payload || { active: false }
+        })
+      }).then(function(r){
+        if(!r.ok) console.warn('Mobile relay publish status:', r.status, msgType);
+      }).catch(function(err){
+        console.warn('Mobile relay publish failed:', msgType, err);
+      });
+    }
 
     var HOUSES = [
       { key:'house-1', name:'House No. 1', x:-8.5, z:6.0 },
@@ -1422,6 +1441,7 @@
 
     var sseSource = null;
     function startServerNotificationStream(){
+      if(!isLocalPrivateHost) return;
       if(typeof EventSource === 'undefined') return;
       if(sseSource) return;
       try {
@@ -1930,10 +1950,7 @@
           body: JSON.stringify(payload && payload.acknowledgedBy ? Object.assign({}, payload, { hospitalName: payload.acknowledgedBy }) : (payload || {}))
         }).catch(function(){});
       }
-      fetch('https://ntfy.sh/' + encodeURIComponent(roomId), {
-        method: 'POST',
-        body: JSON.stringify({ type: 'hospital_state', ts: Date.now(), payload: payload || { active: false } })
-      }).catch(function(){});
+      publishMobileCloudRelay('hospital_state', payload || { active: false, id: 'HCLEAR-' + Date.now() });
     }
 
     window.triggerHospitalInjuryFromMobile = function(){
@@ -2285,10 +2302,6 @@
       if(sbFireChannel){
         try{ sbFireChannel.send({ type: 'broadcast', event: 'speaker_hello', payload: payload }); }catch(e){}
       }
-      fetch('https://ntfy.sh/' + encodeURIComponent(roomId), {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      }).catch(function(){});
     }
 
     function enterSpeakerModeView(){
@@ -2441,10 +2454,7 @@
           body: JSON.stringify(payload || {})
         }).catch(function(){});
       }
-      fetch('https://ntfy.sh/' + encodeURIComponent(roomId), {
-        method: 'POST',
-        body: JSON.stringify({ type: 'fire_state', ts: Date.now(), payload: payload })
-      }).catch(function(){});
+      publishMobileCloudRelay('fire_state', payload || { active: false, id: 'CLEAR-' + Date.now() });
     }
 
     window.triggerFireFromThisMobile = function(){
@@ -2469,7 +2479,7 @@
     };
 
     window.clearFireFromThisMobile = function(){
-      var payload = { active: false };
+      var payload = { active: false, id: 'CLEAR-' + Date.now() };
       evaluateFireAlert(payload);
       broadcastFirePayload(payload);
     };
@@ -2652,17 +2662,22 @@
     }
 
     var lastCloudMsgTime = 0;
-    function handleCloudEnvelope(rawMsg){
+    var seenCloudEventKeys = {};
+    function handleCloudEnvelope(rawMsg, isLiveSse){
       try{
         var env = typeof rawMsg === 'string' ? JSON.parse(rawMsg) : rawMsg;
-        if(env && env.type === 'fire_state' && env.payload){
-          if(!env.ts || env.ts >= lastCloudMsgTime){
-            if(env.ts) lastCloudMsgTime = env.ts;
+        if(!env || !env.type || !env.payload) return;
+        var evtKey = env.type + '|' + (env.payload.id || '') + '|' + (!!env.payload.active) + '|' + (env.ts || '');
+        if(seenCloudEventKeys[evtKey]) return;
+        seenCloudEventKeys[evtKey] = true;
+        if(env.type === 'fire_state'){
+          if(isLiveSse || !env.ts || env.ts >= lastCloudMsgTime){
+            if(env.ts && env.ts > lastCloudMsgTime) lastCloudMsgTime = env.ts;
             evaluateFireAlert(env.payload);
           }
-        } else if(env && env.type === 'speaker_state' && env.payload){
+        } else if(env.type === 'speaker_state'){
           evaluateSpeakerBroadcast(env.payload);
-        } else if(env && env.type === 'hospital_state' && env.payload){
+        } else if(env.type === 'hospital_state'){
           evaluateHospitalAlert(env.payload);
         }
       }catch(e){}
@@ -2686,10 +2701,6 @@
           sbFireChannel.send({ type: 'broadcast', event: 'mobile_hello', payload: payload });
         }catch(e){}
       }
-      fetch('https://ntfy.sh/' + encodeURIComponent(roomId), {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      }).catch(function(){});
     }
 
     var lastSupabaseSyncKey = null;
@@ -2832,13 +2843,19 @@
       fetch('https://ntfy.sh/' + encodeURIComponent(roomId) + '/json?poll=1&since=10m', { cache: 'no-store' })
         .then(function(r){ return r.text(); })
         .then(function(txt){
+          var parsedEnvs = [];
           txt.split('\n').forEach(function(line){
             if(!line.trim()) return;
             try{
               var obj = JSON.parse(line);
-              if(obj && obj.message) handleCloudEnvelope(obj.message);
+              if(obj && obj.message){
+                var env = JSON.parse(obj.message);
+                if(env && env.type && env.payload) parsedEnvs.push(env);
+              }
             }catch(e){}
           });
+          parsedEnvs.sort(function(a, b){ return (a.ts || 0) - (b.ts || 0); });
+          parsedEnvs.forEach(function(env){ handleCloudEnvelope(env, false); });
         }).catch(function(){});
 
       if(typeof EventSource !== 'undefined'){
@@ -2852,7 +2869,7 @@
             if(!ev || !ev.data) return;
             try{
               var obj = JSON.parse(ev.data);
-              if(obj && obj.message) handleCloudEnvelope(obj.message);
+              if(obj && obj.message) handleCloudEnvelope(obj.message, true);
             }catch(e){}
           };
         }catch(e){}
